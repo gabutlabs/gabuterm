@@ -1,0 +1,73 @@
+name: Build and release
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.goos }} ${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [linux, darwin, windows]
+        goarch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        run: |
+          go test ./...
+          sh -n install.sh uninstall.sh scripts/install_test.sh
+          sh scripts/install_test.sh
+
+      - name: Build binary and archive
+        env:
+          CGO_ENABLED: 0
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          set -eu
+          mkdir -p dist
+          binary="gabuterm_${GOOS}_${GOARCH}"
+          if [ "$GOOS" = windows ]; then
+            binary="$binary.exe"
+          fi
+          go build -trimpath -o "dist/$binary" ./cmd
+          if [ "$GOOS" = windows ]; then
+            (cd dist && zip -q "${binary%.exe}.zip" "$binary")
+          else
+            tar -czf "dist/$binary.tar.gz" -C dist "$binary"
+          fi
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: gabuterm-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: gabuterm-*
+          path: release
+          merge-multiple: true
+
+      - name: Create release and upload binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --title "$GITHUB_REF_NAME" --generate-notes
