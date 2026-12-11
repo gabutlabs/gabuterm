@@ -3,6 +3,10 @@ package tui
 import (
 	"gabuterm/internal/models"
 	tea "github.com/charmbracelet/bubbletea"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -44,5 +48,66 @@ func TestDragCopyAcrossScrollback(t *testing.T) {
 	send(tea.MouseButtonLeft, tea.MouseActionPress, 0, 1)
 	if c := send(tea.MouseButtonLeft, tea.MouseActionRelease, 0, 1); c != nil {
 		t.Fatal("click overwrites clipboard")
+	}
+}
+
+func TestCopyVisibleViLinesToClipboard(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS clipboard helper")
+	}
+	dir := t.TempDir()
+	output := filepath.Join(dir, "clipboard")
+	t.Setenv("CLIPBOARD_TEST_OUTPUT", output)
+	t.Setenv("PATH", dir)
+	if err := os.WriteFile(filepath.Join(dir, "pbcopy"), []byte("#!/bin/sh\n/bin/cat > \"$CLIPBOARD_TEST_OUTPUT\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	m := model{width: 80, height: 10, mouseMode: true}
+	m.addSession(models.Server{Name: "test"}, &fakeTabConnection{})
+	tab := m.sessions[0]
+	tab.terminal.Write([]byte(strings.Repeat("shell\r\n", 12) + "\x1b[?1049h\x1b[2J\x1b[H[Service]\r\nExecStart=/opt/app"))
+	for _, ev := range []tea.MouseMsg{{Button: tea.MouseButtonLeft, Action: tea.MouseActionPress, Y: 1}, {Button: tea.MouseButtonLeft, Action: tea.MouseActionMotion, Y: 2, X: 17}, {Button: tea.MouseButtonLeft, Action: tea.MouseActionRelease, Y: 2, X: 17}} {
+		updated, cmd := m.Update(ev)
+		m = updated.(model)
+		if cmd != nil {
+			if result := cmd().(clipboardResult); result.err != nil {
+				t.Fatal(result.err)
+			}
+		}
+	}
+	b, err := os.ReadFile(output)
+	if err != nil || string(b) != "[Service]\nExecStart=/opt/app" {
+		t.Fatalf("clipboard = %q, err %v", b, err)
+	}
+}
+
+func TestNativeMouseFollowsForegroundVi(t *testing.T) {
+	m := model{mouseMode: true}
+	m.addSession(models.Server{Name: "editor"}, &fakeTabConnection{})
+	editor := m.sessions[0]
+	m.addSession(models.Server{Name: "shell"}, &fakeTabConnection{})
+	update := func(msg tea.Msg) { next, _ := m.Update(msg); m = next.(model) }
+	focus := func(n rune) { update(tea.KeyMsg{Type: tea.KeyCtrlB}); update(runeKey(n)) }
+	update(sessionOutputMsg{id: editor.id, data: []byte("\x1b[?1049h")})
+	if !m.mouseMode {
+		t.Fatal("background editor disabled shell wheel")
+	}
+	focus('1')
+	if m.mouseMode {
+		t.Fatal("focused editor captured drag")
+	}
+	focus('2')
+	if !m.mouseMode {
+		t.Fatal("shell lost wheel capture")
+	}
+	focus('1')
+	update(sessionOutputMsg{id: editor.id, data: []byte("\x1b[?1049l")})
+	if !m.mouseMode {
+		t.Fatal("leaving vi did not restore wheel")
+	}
+	update(sessionOutputMsg{id: editor.id, data: []byte("\x1b[?1049h")})
+	update(tea.MouseMsg{Button: tea.MouseButtonLeft, Action: tea.MouseActionPress, Y: 1})
+	if m.mouseMode || editor.selection != nil {
+		t.Fatal("vi drag handled by Gabuterm")
 	}
 }

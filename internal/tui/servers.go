@@ -188,8 +188,8 @@ func terminalDimensions(width, height int) (int, int) {
 }
 
 func (m model) updateTabPrefix(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	wasProfile := m.activeTab == 0
-	if !wasProfile {
+	previousTab := m.activeTab
+	if previousTab != 0 {
 		m.sessions[m.activeTab-1].selection = nil
 	}
 	m.tabPrefix = false
@@ -242,13 +242,9 @@ func (m model) updateTabPrefix(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.updateTerminal(msg)
 		}
 	}
-	if wasProfile && m.activeTab > 0 {
-		m.mouseMode = true
-		return m, tea.EnableMouseCellMotion
-	}
-	if m.activeTab == 0 && m.mouseMode {
-		m.mouseMode = false
-		return m, mouseModeCommand(false)
+	if previousTab != m.activeTab {
+		cmd := m.syncMouseMode()
+		return m, cmd
 	}
 	return m, nil
 }
@@ -297,6 +293,15 @@ func scrollTerminal(tab *sessionTab, lines int) {
 		return
 	}
 	tab.scrollOffset = min(max(tab.scrollOffset+lines, 0), tab.terminal.ScrollbackLen())
+}
+
+func (m *model) syncMouseMode() tea.Cmd {
+	enabled := m.activeTab > 0 && !m.sessions[m.activeTab-1].terminal.IsAltScreen()
+	if enabled == m.mouseMode {
+		return nil
+	}
+	m.mouseMode = enabled
+	return mouseModeCommand(enabled)
 }
 
 func mouseModeCommand(enabled bool) tea.Cmd {
@@ -559,9 +564,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if tab == nil || tab.ended || tab.closing {
 			return m, nil
 		}
+		var mouseCmd tea.Cmd
 		if len(msg.data) > 0 {
+			wasAlt := tab.terminal.IsAltScreen()
 			previousScrollback := tab.terminal.ScrollbackLen()
 			_, _ = tab.terminal.Write(msg.data)
+			if wasAlt != tab.terminal.IsAltScreen() {
+				tab.selection = nil
+				if m.activeTab > 0 && m.sessions[m.activeTab-1] == tab {
+					mouseCmd = m.syncMouseMode()
+				}
+			}
 			if tab.scrollOffset > 0 && !tab.terminal.IsAltScreen() {
 				tab.scrollOffset = min(max(tab.scrollOffset+tab.terminal.ScrollbackLen()-previousScrollback, 0), tab.terminal.ScrollbackLen())
 			}
@@ -577,9 +590,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			} else {
 				tab.endReason = "Disconnected"
 			}
-			return m, cleanupSession(tab.id, tab.connection)
+			return m, tea.Batch(mouseCmd, cleanupSession(tab.id, tab.connection))
 		}
-		return m, readSession(tab.id, tab.connection)
+		return m, tea.Batch(mouseCmd, readSession(tab.id, tab.connection))
 	case sessionCloseDoneMsg:
 		if m.sessionIndex(msg.id) >= 0 {
 			m.removeSession(msg.id)
@@ -953,7 +966,7 @@ func (m model) terminalView(width, height int) string {
 	tab := m.sessions[m.activeTab-1]
 	contentHeight := max(1, height-3)
 	content := renderTerminalBuffer(tab, width, contentHeight)
-	mouseHelp := "Ctrl+B m enables wheel"
+	mouseHelp := "Drag to select · Use terminal Copy · Ctrl+B m enables wheel"
 	if m.mouseMode {
 		mouseHelp = "Wheel scroll · Drag to copy"
 	}
