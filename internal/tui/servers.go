@@ -75,6 +75,7 @@ type sessionTab struct {
 	server       models.Server
 	connection   sshclient.InteractiveConnection
 	terminal     *vt.SafeEmulator
+	selection    *dragSelection
 	scrollOffset int
 	inputDone    <-chan struct{}
 	closing      bool
@@ -187,6 +188,10 @@ func terminalDimensions(width, height int) (int, int) {
 }
 
 func (m model) updateTabPrefix(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	wasProfile := m.activeTab == 0
+	if !wasProfile {
+		m.sessions[m.activeTab-1].selection = nil
+	}
 	m.tabPrefix = false
 	switch key := msg.String(); key {
 	case "n":
@@ -236,6 +241,10 @@ func (m model) updateTabPrefix(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.activeTab > 0 {
 			return m.updateTerminal(msg)
 		}
+	}
+	if wasProfile && m.activeTab > 0 {
+		m.mouseMode = true
+		return m, tea.EnableMouseCellMotion
 	}
 	if m.activeTab == 0 && m.mouseMode {
 		m.mouseMode = false
@@ -300,21 +309,25 @@ func mouseModeCommand(enabled bool) tea.Cmd {
 }
 
 func (m model) updateTerminalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if m.activeTab <= 0 || m.activeTab > len(m.sessions) || msg.Y < 1 || msg.Y >= m.height-2 {
-		return m, nil
-	}
-	if msg.Button != tea.MouseButtonWheelUp && msg.Button != tea.MouseButtonWheelDown {
+	if m.activeTab <= 0 || m.activeTab > len(m.sessions) {
 		return m, nil
 	}
 	tab := m.sessions[m.activeTab-1]
-	if tab.ended || tab.closing || tab.connection == nil || tab.terminal == nil {
+	inside := msg.Y >= 1 && msg.Y <= tab.terminal.Height()
+	if !inside && tab.selection == nil {
 		return m, nil
+	}
+	if msg.Button != tea.MouseButtonWheelUp && msg.Button != tea.MouseButtonWheelDown {
+		return m, tab.selectMouse(msg)
 	}
 	button := uv.MouseWheelUp
 	if msg.Button == tea.MouseButtonWheelDown {
 		button = uv.MouseWheelDown
 	}
-	if tab.terminal.IsAltScreen() {
+	if tab.terminal.IsAltScreen() && tab.selection == nil {
+		if tab.ended || tab.closing {
+			return m, nil
+		}
 		modifier := uv.KeyMod(0)
 		if msg.Shift {
 			modifier |= uv.ModShift
@@ -334,6 +347,9 @@ func (m model) updateTerminalMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		scrollTerminal(tab, 3)
 	} else {
 		scrollTerminal(tab, -3)
+	}
+	if tab.selection != nil {
+		tab.selection.end = tab.mousePoint(msg)
 	}
 	return m, nil
 }
@@ -459,6 +475,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		width, height := terminalDimensions(m.width, m.height)
 		for _, tab := range m.sessions {
 			if tab.terminal != nil {
+				tab.selection = nil
 				tab.terminal.Resize(width, height)
 			}
 			if tab.connection != nil && !tab.ended {
@@ -530,11 +547,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		tab := m.sessions[len(m.sessions)-1]
 		tab.inputDone = startTerminalInputPump(tab.terminal, tab.connection)
 		width, height := terminalDimensions(m.width, m.height)
+		tab.selection = nil
 		tab.terminal.Resize(width, height)
 		if err := tab.connection.Resize(width, height); err != nil {
 			m.status = "Could not resize SSH terminal: " + err.Error()
 		}
-		return m, readSession(tab.id, tab.connection)
+		m.mouseMode = true
+		return m, tea.Batch(tea.EnableMouseCellMotion, readSession(tab.id, tab.connection))
 	case sessionOutputMsg:
 		tab := m.sessionByID(msg.id)
 		if tab == nil || tab.ended || tab.closing {
@@ -580,6 +599,13 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if tab := m.sessionByID(msg.id); tab != nil {
 				tab.endReason = "Disconnected: " + msg.err.Error()
 			}
+		}
+		return m, nil
+	case clipboardResult:
+		if msg.err != nil {
+			m.status = "Copy failed: " + msg.err.Error()
+		} else {
+			m.status = "Selection copied"
 		}
 		return m, nil
 	case tea.MouseMsg:
@@ -926,10 +952,10 @@ func (m model) View() string {
 func (m model) terminalView(width, height int) string {
 	tab := m.sessions[m.activeTab-1]
 	contentHeight := max(1, height-3)
-	content := renderTerminalBuffer(tab.terminal, width, max(1, contentHeight), tab.scrollOffset)
+	content := renderTerminalBuffer(tab, width, contentHeight)
 	mouseHelp := "Ctrl+B m enables wheel"
 	if m.mouseMode {
-		mouseHelp = "Ctrl+B m restores copy"
+		mouseHelp = "Wheel scroll · Drag to copy"
 	}
 	footer := mouseHelp + " · Ctrl+B PgUp/Dn history · Ctrl+B n/p tabs · Ctrl+B x/q"
 	if tab.ended {
@@ -944,7 +970,8 @@ func (m model) terminalView(width, height int) string {
 	return strings.Join(parts, "\n")
 }
 
-func renderTerminalBuffer(terminal *vt.SafeEmulator, width, height, scrollOffset int) string {
+func renderTerminalBuffer(tab *sessionTab, width, height int) string {
+	terminal, scrollOffset := tab.terminal, tab.scrollOffset
 	screen := uv.NewScreenBuffer(width, height)
 	terminal.Draw(&screen, screen.Bounds())
 	scrollbackLen := terminal.ScrollbackLen()
@@ -977,7 +1004,9 @@ func renderTerminalBuffer(terminal *vt.SafeEmulator, width, height, scrollOffset
 		}
 		screen = visible
 	}
-	if scrollOffset == 0 && !terminal.CursorHidden() {
+	if tab.selection != nil {
+		tab.selection.highlight(screen, tab.topRow())
+	} else if scrollOffset == 0 && !terminal.CursorHidden() {
 		position := terminal.CursorPosition()
 		if cell := screen.CellAt(position.X, position.Y); cell != nil {
 			cursor := cell.Clone()
